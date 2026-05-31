@@ -10,7 +10,6 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
-import kotlinx.coroutines.flow.Flow
 
 enum class FtpLogType {
     SESSION,     // connect / disconnect
@@ -31,7 +30,7 @@ enum class FtpLogType {
 data class FtpLogEvent(
     val type: FtpLogType,
     val message: String,
-    val clientIp: String? = null,
+    val clientIp: Long? = null,
     val isBegin: Boolean? = null,
     val fileName: String? = null,
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

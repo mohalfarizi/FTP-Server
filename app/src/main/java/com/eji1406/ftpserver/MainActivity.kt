@@ -43,6 +43,8 @@ import com.eji1406.ftpserver.ui.screen.setting.SettingScreen
 import com.eji1406.ftpserver.ui.theme.FTPServerTheme
 import com.eji1406.ftpserver.ui.utils.PermissionHelper
 import androidx.core.net.toUri
+import com.eji1406.ftpserver.ui.screen.logs.LogsHolder
+import com.eji1406.ftpserver.ui.screen.logs.LogsScreen
 import org.koin.androidx.viewmodel.ext.android.viewModel
 
 class MainActivity : ComponentActivity() {
@@ -101,10 +103,11 @@ class MainActivity : ComponentActivity() {
                         when (page) {
                             is Pages.Home -> HomeScreen(
                                 remember { nav.getHolder(page) { HomeHolder(model.manager, model.configRepository) } },
-                                navToSetting = { nav.navigateTo(Pages.Setting) }
+                                navToSetting = { nav.navigateTo(Pages.Setting) },
+                                navToLog = { nav.navigateTo(Pages.Log) }
                             )
                             is Pages.Setting -> SettingScreen(remember { nav.getHolder(page) { SettingHolder(model.configRepository) } }, nav::back)
-                            else -> {}
+                            is Pages.Log -> LogsScreen(remember { nav.getHolder(page) { LogsHolder(repository = model.logRepository) } }, nav::back)
                         }
                     }
                 }

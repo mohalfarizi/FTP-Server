@@ -1,19 +1,22 @@
 package com.eji1406.ftpserver.data
 
-import android.util.Log
 import com.eji1406.ftpserver.data.config.FtpServerConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.apache.ftpserver.FtpServerFactory
 import org.apache.ftpserver.ftplet.Authority
 import org.apache.ftpserver.ftplet.DefaultFtplet
@@ -31,7 +34,6 @@ import org.apache.ftpserver.usermanager.impl.WritePermission
 import org.apache.mina.core.session.IoSession
 import java.io.File
 import java.net.BindException
-import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -41,7 +43,7 @@ class FtpServerManager : FtpServerManagerBase() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    val logFlow = MutableSharedFlow<FtpLogEvent>(extraBufferCapacity = 64)
+    val logFlow = MutableSharedFlow<FtpLogEvent>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private val _state = MutableStateFlow<FtpServerState>(FtpServerState.Stopped)
     override val state: StateFlow<FtpServerState> = _state.asStateFlow()
@@ -49,21 +51,25 @@ class FtpServerManager : FtpServerManagerBase() {
     private val _transferSpeed = MutableStateFlow(TransferSpeed(0L, 0L))
     override val transferSpeed: StateFlow<TransferSpeed> = _transferSpeed.asStateFlow()
 
+    private val _sessionIds = MutableStateFlow<Set<SessionInfo>>(emptySet())
+    val sessionIds: StateFlow<Set<SessionInfo>> = _sessionIds.asStateFlow()
+
     private var server: org.apache.ftpserver.FtpServer? = null
     private var speedPollingJob: Job? = null
 
     // Active sessions tracked by client IP: ip -> IoSession
-    private val activeSessions = ConcurrentHashMap<String, IoSession>()
+    private val activeSessions = ConcurrentHashMap<Long, IoSession>()
 
     // Byte snapshots from the previous polling tick, for delta calculation
-    private val prevReadBytes = ConcurrentHashMap<String, Long>()
-    private val prevWrittenBytes = ConcurrentHashMap<String, Long>()
+    private val prevReadBytes = ConcurrentHashMap<Long, Long>()
+    private val prevWrittenBytes = ConcurrentHashMap<Long, Long>()
+
+    private val mutex = Mutex()
 
     override fun start(config: FtpServerConfig) {
-        if (isRunning) stop()
-        _state.value = FtpServerState.Starting
-
-        scope.launch {
+        scope.launch { mutex.withLock {
+            if (isRunning) doStop()
+            _state.value = FtpServerState.Starting
             try {
                 val ip = getWifiIpAddress()
                     ?: return@launch applyError(
@@ -91,7 +97,7 @@ class FtpServerManager : FtpServerManagerBase() {
                 serverFactory.userManager = userManager
 
                 serverFactory.ftplets = linkedMapOf(
-                    "speedTracker" to SpeedTrackerFtplet(activeSessions, logFlow)
+                    "speedTracker" to SpeedTrackerFtplet(activeSessions, logFlow, _sessionIds)
                 )
 
                 val ftpServer = serverFactory.createServer()
@@ -113,10 +119,16 @@ class FtpServerManager : FtpServerManagerBase() {
                     type = FtpServerState.Error.ErrorType.UNKNOWN,
                 )
             }
-        }
+        } }
     }
 
     override fun stop() {
+        scope.launch {
+            mutex.withLock { doStop() }
+        }
+    }
+
+    private fun doStop() {
         speedPollingJob?.cancel()
         speedPollingJob = null
         server?.stop()
@@ -125,12 +137,15 @@ class FtpServerManager : FtpServerManagerBase() {
         prevReadBytes.clear()
         prevWrittenBytes.clear()
         _transferSpeed.value = TransferSpeed(0L, 0L)
+        _sessionIds.value = emptySet()
         _state.value = FtpServerState.Stopped
     }
 
     override fun release() {
-        stop()
-        scope.cancel()
+        scope.launch {
+            mutex.withLock { doStop() }
+            scope.cancel()
+        }
     }
 
     // region Internals
@@ -168,13 +183,15 @@ class FtpServerManager : FtpServerManagerBase() {
                     val currentRead = ioSession.readBytes
                     val currentWritten = ioSession.writtenBytes
 
-                    val prevRead = prevReadBytes[ip] ?: currentRead
-                    val prevWritten = prevWrittenBytes[ip] ?: currentWritten
+                    // First tick: just store baseline, skip reporting
+                    if (!prevReadBytes.contains(ip)) {
+                        prevReadBytes[ip] = currentRead
+                        prevWrittenBytes[ip] = currentWritten
+                        continue
+                    }
 
-                    val upPerSec = (currentRead - prevRead) * 1000L / SPEED_POLL_INTERVAL_MS
-                    val downPerSec = (currentWritten - prevWritten) * 1000L / SPEED_POLL_INTERVAL_MS
-
-                    Log.d("FtpServerManager", "ip: $ip, upPerSec: $upPerSec, downPerSec: $downPerSec")
+                    val upPerSec = (currentRead - prevReadBytes[ip]!!) * 1000L / SPEED_POLL_INTERVAL_MS
+                    val downPerSec = (currentWritten - prevWrittenBytes[ip]!!) * 1000L / SPEED_POLL_INTERVAL_MS
 
                     prevReadBytes[ip] = currentRead
                     prevWrittenBytes[ip] = currentWritten
@@ -183,7 +200,7 @@ class FtpServerManager : FtpServerManagerBase() {
                     totalDown += downPerSec.coerceAtLeast(0L)
 
                     perClient += ClientTransferSpeed(
-                        clientIp = ip,
+                        clientId = ip,
                         uploadBytesPerSec = upPerSec.coerceAtLeast(0L),
                         downloadBytesPerSec = downPerSec.coerceAtLeast(0L),
                     )
@@ -207,66 +224,78 @@ class FtpServerManager : FtpServerManagerBase() {
     private fun getWifiIpAddress(): String? {
         return NetworkInterface.getNetworkInterfaces()
             ?.toList()
-            ?.flatMap { it.inetAddresses.toList() }
-            ?.firstOrNull { addr ->
-                !addr.isLoopbackAddress &&
-                        addr is InetAddress &&
-                        addr.hostAddress?.contains(':') == false
-            }
+            ?.firstOrNull { it.name.startsWith("wlan") && it.isUp }
+            ?.inetAddresses?.toList()
+            ?.firstOrNull { !it.isLoopbackAddress && it.hostAddress?.contains(':') == false }
             ?.hostAddress
     }
 
     // endregion
 
     private class SpeedTrackerFtplet(
-        private val activeSessions: ConcurrentHashMap<String, IoSession>,
-        private val logFlow: MutableSharedFlow<FtpLogEvent>
+        private val activeSessions: ConcurrentHashMap<Long, IoSession>,
+        private val logFlow: MutableSharedFlow<FtpLogEvent>,
+        private val ipSets: MutableStateFlow<Set<SessionInfo>>
     ) : DefaultFtplet() {
 
         private val pendingRenames = ConcurrentHashMap<UUID, String>()
+        private val sessionIdMap = ConcurrentHashMap<UUID, Long>()
+
+        private val ioSessionField: java.lang.reflect.Field? by lazy {
+            runCatching {
+                Class.forName("org.apache.ftpserver.impl.DefaultFtpSession")
+                    .getDeclaredField("ioSession")
+                    .also { it.isAccessible = true }
+            }.getOrNull()
+        }
 
         override fun onConnect(session: FtpSession): FtpletResult {
-            val ip = clientIp(session) ?: return FtpletResult.DEFAULT
             val ioSession = ioSessionFrom(session) ?: return FtpletResult.DEFAULT
-            activeSessions[ip] = ioSession
-            log(FtpLogType.SESSION, "connect", ip, true)
+            val ip = clientIp(session) ?: return FtpletResult.DEFAULT
+            val id = ioSession.id
+            sessionIdMap[session.sessionId] = id
+            activeSessions[id] = ioSession
+            ipSets.update { it + SessionInfo(id, ip) }
+            log(FtpLogType.SESSION, "connect", id, true)
             return FtpletResult.DEFAULT
         }
 
         override fun onDisconnect(session: FtpSession): FtpletResult {
-            val ip = clientIp(session) ?: return FtpletResult.DEFAULT
-            activeSessions.remove(ip)
             pendingRenames.remove(session.sessionId)
-            log(FtpLogType.SESSION, "disconnect", ip, false)
+            val id = sessionIdMap.remove(session.sessionId) ?: return FtpletResult.DEFAULT
+            sessionIdMap.remove(session.sessionId)
+            activeSessions.remove(id)
+            ipSets.update { set -> set.filter { it.id != id }.toSet() }
+            log(FtpLogType.SESSION, "disconnect", id, false)
             return FtpletResult.DEFAULT
         }
 
         override fun beforeCommand(session: FtpSession, request: FtpRequest): FtpletResult {
-            val ip = clientIp(session)
+            val id = sessionIdMap[session.sessionId]
             when (request.command) {
-                "STOR", "STOU" -> log(FtpLogType.UPLOAD,   "upload",   ip, true,  request.argument)
-                "RETR"         -> log(FtpLogType.DOWNLOAD,  "download", ip, true,  request.argument)
-                "APPE"         -> log(FtpLogType.APPEND,    "append",   ip, true,  request.argument)
-                "MKD"          -> log(FtpLogType.MKDIR,     "mkdir",    ip, true,  request.argument)
-                "RMD"          -> log(FtpLogType.RMDIR,     "rmdir",    ip, true,  request.argument)
-                "DELE"         -> log(FtpLogType.DELETE,    "delete",   ip, true,  request.argument)
+                "STOR", "STOU" -> log(FtpLogType.UPLOAD,   "upload",   id, true,  request.argument)
+                "RETR"         -> log(FtpLogType.DOWNLOAD,  "download", id, true,  request.argument)
+                "APPE"         -> log(FtpLogType.APPEND,    "append",   id, true,  request.argument)
+                "MKD"          -> log(FtpLogType.MKDIR,     "mkdir",    id, true,  request.argument)
+                "RMD"          -> log(FtpLogType.RMDIR,     "rmdir",    id, true,  request.argument)
+                "DELE"         -> log(FtpLogType.DELETE,    "delete",   id, true,  request.argument)
                 "RNFR"         -> pendingRenames[session.sessionId] = request.argument ?: return FtpletResult.DEFAULT
             }
             return FtpletResult.DEFAULT
         }
 
         override fun afterCommand(session: FtpSession, request: FtpRequest, reply: FtpReply): FtpletResult {
-            val ip = clientIp(session)
+            val id = sessionIdMap[session.sessionId]
             when (request.command) {
-                "STOR", "STOU" -> log(FtpLogType.UPLOAD,   "upload",   ip, false, request.argument)
-                "RETR"         -> log(FtpLogType.DOWNLOAD,  "download", ip, false, request.argument)
-                "APPE"         -> log(FtpLogType.APPEND,    "append",   ip, false, request.argument)
-                "MKD"          -> log(FtpLogType.MKDIR,     "mkdir",    ip, false, request.argument)
-                "RMD"          -> log(FtpLogType.RMDIR,     "rmdir",    ip, false, request.argument)
-                "DELE"         -> log(FtpLogType.DELETE,    "delete",   ip, false, request.argument)
+                "STOR", "STOU" -> log(FtpLogType.UPLOAD,   "upload",   id, false, request.argument)
+                "RETR"         -> log(FtpLogType.DOWNLOAD,  "download", id, false, request.argument)
+                "APPE"         -> log(FtpLogType.APPEND,    "append",   id, false, request.argument)
+                "MKD"          -> log(FtpLogType.MKDIR,     "mkdir",    id, false, request.argument)
+                "RMD"          -> log(FtpLogType.RMDIR,     "rmdir",    id, false, request.argument)
+                "DELE"         -> log(FtpLogType.DELETE,    "delete",   id, false, request.argument)
                 "PASS" -> when (reply.code) {
-                    230 -> log(FtpLogType.AUTH, "success", ip, false)
-                    530 -> log(FtpLogType.AUTH, "fail",    ip, false)
+                    230 -> log(FtpLogType.AUTH, "success", id, true)
+                    530 -> log(FtpLogType.AUTH, "fail",    id, false)
                 }
                 "RNTO" -> {
                     val oldPath = pendingRenames.remove(session.sessionId)
@@ -276,33 +305,33 @@ class FtpServerManager : FtpServerManagerBase() {
 
                     val isMove = File(oldPath).parent != File(newPath).parent
                     if (isMove) {
-                        log(FtpLogType.MOVE, "move", ip, true,  oldPath)
-                        log(FtpLogType.MOVE, "move", ip, false, newPath)
+                        log(FtpLogType.MOVE, "move", id, true,  oldPath)
+                        log(FtpLogType.MOVE, "move", id, false, newPath)
                     } else {
-                        log(FtpLogType.RENAME, "rename", ip, true,  oldPath)
-                        log(FtpLogType.RENAME, "rename", ip, false, newPath)
+                        log(FtpLogType.RENAME, "rename", id, true,  oldPath)
+                        log(FtpLogType.RENAME, "rename", id, false, newPath)
                     }
                 }
+                "CWD", "CDUP" -> log(FtpLogType.CHANGE_DIR, "change directory", id, true, request.argument)
             }
             return FtpletResult.DEFAULT
         }
 
+        private fun ioSessionFrom(session: FtpSession): IoSession? = runCatching {
+            ioSessionField?.get(session) as? IoSession
+        }.getOrNull()
+
         private fun clientIp(session: FtpSession): String? =
             session.clientAddress?.address?.hostAddress
 
-        private fun ioSessionFrom(session: FtpSession): IoSession? = runCatching {
-            val field = session.javaClass.getDeclaredField("ioSession")
-            field.isAccessible = true
-            field.get(session) as? IoSession
-        }.getOrNull()
 
         private fun log(
             type: FtpLogType,
             message: String,
-            clientIp: String? = null,
+            clientId: Long? = null,
             isBegin: Boolean? = null,
             fileName: String? = null
-        ) { logFlow.tryEmit(FtpLogEvent(type, message, clientIp, isBegin, fileName)) }
+        ) { logFlow.tryEmit(FtpLogEvent(type, message, clientId, isBegin, fileName)) }
     }
 
     companion object {

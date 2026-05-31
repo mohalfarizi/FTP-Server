@@ -72,7 +72,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UIConfig.HomeScreen(holder: HomeHolder, navToSetting: () -> Unit, modifier: Modifier = Modifier) {
+fun UIConfig.HomeScreen(holder: HomeHolder, navToSetting: () -> Unit, navToLog: () -> Unit, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val snackBarHostState = remember { SnackbarHostState() }
     val config by holder.serverConfig.collectAsStateWithLifecycle()
@@ -105,7 +105,7 @@ fun UIConfig.HomeScreen(holder: HomeHolder, navToSetting: () -> Unit, modifier: 
                 modifier,
                 navBack = null
             ) {
-                OutlinedIconButton({}, Modifier.padding(end = 10.dp), shape = sh.button) { Icon(AppIcons.ListBullet, null) }
+                OutlinedIconButton(navToLog, Modifier.padding(end = 10.dp), shape = sh.button) { Icon(AppIcons.ListBullet, null) }
             }
         },
         snackBarHost = { SnackbarHost(snackBarHostState) }
@@ -414,7 +414,7 @@ private fun UIConfig.DialogServerInfo(holder: HomeHolder, username: String, pass
 private fun HomePreview() {
     FTPServerTheme {
         with(LocalUIConfig.current) {
-            HomeScreen(remember { HomeHolder(TestFtpServerManager(), TestFtpServerConfigRepository()) }, {})
+            HomeScreen(remember { HomeHolder(TestFtpServerManager(), TestFtpServerConfigRepository()) }, {}, {})
         }
     }
 }

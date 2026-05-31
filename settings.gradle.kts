@@ -21,5 +21,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "FTP Server"
 include(":app")
+//include(":cattycat")
+//project(":cattycat").projectDir = file("/home/oem/AndroidProjects/AndroidStudioProjects/AppBasic/cattycat")
 include(":cattycat")
-project(":cattycat").projectDir = file("/home/oem/AndroidProjects/AndroidStudioProjects/AppBasic/cattycat")

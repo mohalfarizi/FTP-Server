@@ -52,6 +52,8 @@ class Color1(colors: ColorScheme) {
     val greenChips = OutlineColors(greenContainer, greenContent, greenDivider)
     val yellowChips = OutlineColors(Color(0xFFFDFCE9), Color(0xFFAB8645), Color(0xFFF8E99C))
     val indigoChips = OutlineColors(Color(0xFFF1F6FF), Color(0xFF6D83E1), Color(0xFFC8DBFD))
+    val grayChips = OutlineColors(Color(0xFFE5E5E5), Color(0xFF808080), Color(0xFFABABAB))
+    val redChips = OutlineColors(colors.errorContainer, colors.error, colors.error.copy(0.6f))
     // GENERAL ###############################################
     val background = colors.background
     val container = colors.surfaceContainerLowest

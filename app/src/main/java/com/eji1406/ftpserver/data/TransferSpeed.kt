@@ -4,7 +4,7 @@ import androidx.compose.runtime.Stable
 
 @Stable
 data class ClientTransferSpeed(
-    val clientIp: String,
+    val clientId: Long,
     val uploadBytesPerSec: Long,
     val downloadBytesPerSec: Long,
 )

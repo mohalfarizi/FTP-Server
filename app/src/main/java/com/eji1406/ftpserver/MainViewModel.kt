@@ -5,22 +5,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import com.eji14.cattycat.navigation.PageNavigation
 import com.eji1406.ftpserver.basic.Pages
+import com.eji1406.ftpserver.data.FtpDatabase
 import com.eji1406.ftpserver.data.FtpServerManager
 import com.eji1406.ftpserver.data.config.FtpServerConfigRepositoryImpl
-import com.eji1406.ftpserver.data.repository.FtpLogRepository
+import com.eji1406.ftpserver.data.repository.RealFtpLogRepository
 import com.eji1406.ftpserver.ui.utils.PermissionHelper
-import kotlinx.coroutines.launch
 
 class MainViewModel(
     context: Context,
     val configRepository: FtpServerConfigRepositoryImpl,
-    val logRepository: FtpLogRepository
+    database: FtpDatabase
 ) : ViewModel() {
+    val logRepository = RealFtpLogRepository(database, FtpServerManager())
     val nav = PageNavigation<Pages>(Pages.Home)
-    val manager = FtpServerManager()
+
+    val manager = logRepository.manager
 
     var showRequirementDialog by mutableStateOf(false)
     var isStorageGranted by mutableStateOf(false)
@@ -32,13 +33,6 @@ class MainViewModel(
         isStorageGranted = PermissionHelper.hasStoragePermission(context)
         isNotificationGranted = PermissionHelper.hasNotificationPermission(context)
         showRequirementDialog = !isStorageGranted || !isNotificationGranted
-
-        viewModelScope.launch {
-            manager.logFlow.collect { event ->
-                logRepository.insertLog(event)
-
-            }
-        }
     }
 
     fun closeRequirementDialog() {
@@ -46,8 +40,7 @@ class MainViewModel(
     }
 
     override fun onCleared() {
-        viewModelScope.launch { logRepository.deleteAllLogs() }
         super.onCleared()
-        manager.release()
+        logRepository.release()
     }
 }
